@@ -30,6 +30,14 @@ except ImportError:
     _HAS_TORCH_INT4 = False
     TorchInt4MoEWrapper = None
 
+try:
+    from .utils.kleidi_int4 import KleidiInt4MoEWrapper
+
+    _HAS_KLEIDI_INT4 = True
+except ImportError:
+    _HAS_KLEIDI_INT4 = False
+    KleidiInt4MoEWrapper = None
+
 
 class KTMoEWrapper:
     """
@@ -115,6 +123,12 @@ class KTMoEWrapper:
                     "TORCHINT4 backend not available. " "Recompile kt-kernel with CPUINFER_USE_TORCH_INT4=ON."
                 )
             backend_cls = TorchInt4MoEWrapper
+        elif method == "KLEIDIINT4":
+            if not _HAS_KLEIDI_INT4 or KleidiInt4MoEWrapper is None:
+                raise RuntimeError(
+                    "KLEIDIINT4 backend not available. " "Recompile kt-kernel with CPUINFER_USE_TORCH_INT4=ON."
+                )
+            backend_cls = KleidiInt4MoEWrapper
         else:
             raise NotImplementedError(f"Unsupported method: {method}")
 

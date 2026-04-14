@@ -63,6 +63,7 @@ static const bool _is_plain_ = false;
 #include "operators/llamafile/moe.hpp"
 #ifdef USE_TORCH_INT4
 #include "operators/torch_int4/moe.hpp"
+#include "operators/kleidi_int4/moe.hpp"
 #endif
 #include "pybind11/pybind11.h"
 
@@ -576,6 +577,7 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
 
 #ifdef USE_TORCH_INT4
   bind_moe_module<TORCH_INT4_MOE_TP>(moe_module, "TorchInt4_MOE");
+  bind_moe_module<KLEIDI_INT4_MOE_TP>(moe_module, "KleidiInt4_MOE");
 #endif
 
 #if defined(__x86_64__) && defined(USE_AMX_AVX_KERNEL)
