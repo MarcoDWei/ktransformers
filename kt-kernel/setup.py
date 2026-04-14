@@ -26,6 +26,7 @@ Environment knobs (export before running pip install .):
   CPUINFER_ENABLE_AVX512_VBMI=OFF ON/OFF -> -DLLAMA_AVX512_VBMI (required for FP8 MoE)
   CPUINFER_BLIS_ROOT=/path/to/blis  Forward to -DBLIS_ROOT
 
+  CPUINFER_USE_TORCH_INT4=ON      ON/OFF -> -DKTRANSFORMERS_USE_TORCH_INT4 (libtorch INT4 MoE backend)
 
   CPUINFER_ENABLE_LTO=ON          ON/OFF -> -DCPUINFER_ENABLE_LTO (your added option)
   CPUINFER_LTO_JOBS=8             Forward to -DCPUINFER_LTO_JOBS
@@ -45,6 +46,7 @@ Or build wheel:
 
 Resulting wheel exposes a top-level package `kt_kernel` with AMXMoEWrapper and other kernel wrappers.
 """
+
 from __future__ import annotations
 import os
 import re
@@ -613,6 +615,9 @@ class CMakeBuild(build_ext):
 
         # CUDA static runtime toggle
         _forward_bool_env(cmake_args, "CPUINFER_CUDA_STATIC_RUNTIME", "KTRANSFORMERS_CUDA_STATIC_RUNTIME")
+
+        # Torch INT4 backend
+        _forward_bool_env(cmake_args, "CPUINFER_USE_TORCH_INT4", "KTRANSFORMERS_USE_TORCH_INT4")
 
         # GPU backends (mutually exclusive expected)
         if _env_get_bool("CPUINFER_USE_CUDA", False):

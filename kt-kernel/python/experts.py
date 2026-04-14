@@ -22,6 +22,14 @@ from .utils.amx import AMXMoEWrapper, NativeMoEWrapper
 from .utils.llamafile import LlamafileMoEWrapper
 from .utils.moe_kernel import GeneralMoEWrapper
 
+try:
+    from .utils.torch_int4 import TorchInt4MoEWrapper
+
+    _HAS_TORCH_INT4 = True
+except ImportError:
+    _HAS_TORCH_INT4 = False
+    TorchInt4MoEWrapper = None
+
 
 class KTMoEWrapper:
     """
@@ -101,6 +109,12 @@ class KTMoEWrapper:
             backend_cls = LlamafileMoEWrapper
         elif method in ["MOE_INT4", "MOE_INT8"]:
             backend_cls = GeneralMoEWrapper
+        elif method == "TORCHINT4":
+            if not _HAS_TORCH_INT4 or TorchInt4MoEWrapper is None:
+                raise RuntimeError(
+                    "TORCHINT4 backend not available. " "Recompile kt-kernel with CPUINFER_USE_TORCH_INT4=ON."
+                )
+            backend_cls = TorchInt4MoEWrapper
         else:
             raise NotImplementedError(f"Unsupported method: {method}")
 

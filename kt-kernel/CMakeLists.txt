@@ -24,6 +24,7 @@ option(KTRANSFORMERS_CPU_DEBUG "ktransformers: DEBUG CPU use AMX" OFF)
 option(KTRANSFORMERS_CPU_MLA "ktransformers: CPU use MLA" OFF)
 option(KTRANSFORMERS_CPU_MOE_KERNEL "ktransformers: CPU use moe kernel" OFF)
 option(KTRANSFORMERS_CPU_MOE_AMD "ktransformers: CPU use moe kernel for amd" OFF)
+option(KTRANSFORMERS_USE_TORCH_INT4 "ktransformers: use libtorch INT4 MoE backend" OFF)
 # LTO control
 option(CPUINFER_ENABLE_LTO "Enable link time optimization (IPO)" OFF)
 
@@ -496,6 +497,51 @@ if(KTRANSFORMERS_CPU_MOE_KERNEL)
 endif()
 message(STATUS "SOURCE_DIR7: ${SOURCE_DIR7}")
 
+# Torch INT4 backend using libtorch
+if(KTRANSFORMERS_USE_TORCH_INT4)
+    # Find Torch (libtorch). Users can set CMAKE_PREFIX_PATH to the libtorch installation.
+    # Or if python torch is installed, we auto-detect via torch.utils.cmake_prefix_path.
+    find_package(Torch QUIET)
+    if(NOT Torch_FOUND)
+        # Try to discover torch cmake path from Python
+        # Use PYTHON_EXECUTABLE if set (from setup.py), fallback to python3
+        if(PYTHON_EXECUTABLE)
+            set(_PYTHON_CMD "${PYTHON_EXECUTABLE}")
+        else()
+            set(_PYTHON_CMD "python3")
+        endif()
+        execute_process(
+            COMMAND ${_PYTHON_CMD} -c "import torch; print(torch.utils.cmake_prefix_path)"
+            OUTPUT_VARIABLE TORCH_CMAKE_PREFIX
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            RESULT_VARIABLE TORCH_PREFIX_RV
+            ERROR_QUIET
+        )
+        if(TORCH_PREFIX_RV EQUAL 0 AND EXISTS "${TORCH_CMAKE_PREFIX}")
+            list(PREPEND CMAKE_PREFIX_PATH "${TORCH_CMAKE_PREFIX}")
+            # Also set Torch_DIR explicitly for pip build isolation environments
+            execute_process(
+                COMMAND ${_PYTHON_CMD} -c "import torch; import os; print(os.path.dirname(torch.__file__))"
+                OUTPUT_VARIABLE _TORCH_PKG_DIR
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET
+            )
+            if(EXISTS "${_TORCH_PKG_DIR}/share/cmake/Torch")
+                set(Torch_DIR "${_TORCH_PKG_DIR}/share/cmake/Torch")
+            endif()
+            find_package(Torch REQUIRED)
+        else()
+            message(FATAL_ERROR
+                "KTRANSFORMERS_USE_TORCH_INT4=ON but Torch (libtorch) not found.\n"
+                "Set CMAKE_PREFIX_PATH to the libtorch installation directory, e.g.:\n"
+                "  -DCMAKE_PREFIX_PATH=/path/to/libtorch\n"
+                "Or install PyTorch: pip install torch")
+        endif()
+    endif()
+    message(STATUS "Found Torch: ${TORCH_INSTALL_PREFIX}")
+    message(STATUS "Torch libraries: ${TORCH_LIBRARIES}")
+    add_compile_definitions(USE_TORCH_INT4=1)
+endif()
 
 
 set(ALL_SOURCES ${SOURCE_DIR1} ${SOURCE_DIR2} ${SOURCE_DIR3} ${SOURCE_DIR4} ${SOURCE_DIR5} ${SOURCE_DIR6} ${SOURCE_DIR7})
@@ -628,6 +674,17 @@ if(NOT HOST_IS_X86 AND KTRANSFORMERS_CPU_USE_KML)
     target_compile_definitions(${PROJECT_NAME} PRIVATE CPU_USE_KML)
 endif()
 target_link_libraries(${PROJECT_NAME} PRIVATE llama PkgConfig::HWLOC OpenMP::OpenMP_CXX)
+
+# Link libtorch for Torch INT4 backend
+if(KTRANSFORMERS_USE_TORCH_INT4)
+    target_include_directories(${PROJECT_NAME} PRIVATE ${TORCH_INCLUDE_DIRS})
+    target_link_libraries(${PROJECT_NAME} PRIVATE ${TORCH_LIBRARIES})
+    # Torch headers need C++17; our project already uses C++20 which is fine.
+    # Disable Torch's own CXX11 ABI define if it conflicts (unlikely but safe).
+    set_property(TARGET ${PROJECT_NAME} APPEND PROPERTY COMPILE_OPTIONS ${TORCH_CXX_FLAGS})
+    message(STATUS "Torch INT4 backend enabled, linked libtorch to ${PROJECT_NAME}")
+endif()
+
 if(NOT HOST_IS_X86 AND KTRANSFORMERS_CPU_USE_KML)
     if(KTRANSFORMERS_CPU_DEBUG)
         # add_executable(convert-test ${CMAKE_CURRENT_SOURCE_DIR}/operators/kml/convert-test.cpp)

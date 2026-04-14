@@ -61,6 +61,9 @@ static const bool _is_plain_ = false;
 #include "operators/llamafile/mla.hpp"
 #include "operators/llamafile/mlp.h"
 #include "operators/llamafile/moe.hpp"
+#ifdef USE_TORCH_INT4
+#include "operators/torch_int4/moe.hpp"
+#endif
 #include "pybind11/pybind11.h"
 
 namespace py = pybind11;
@@ -570,6 +573,10 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
   py::class_<MoE_Interface, std::shared_ptr<MoE_Interface>>(moe_module, "MoE_Interface");
 
   bind_moe_module<LLAMA_MOE_TP>(moe_module, "MOE");
+
+#ifdef USE_TORCH_INT4
+  bind_moe_module<TORCH_INT4_MOE_TP>(moe_module, "TorchInt4_MOE");
+#endif
 
 #if defined(__x86_64__) && defined(USE_AMX_AVX_KERNEL)
   bind_moe_module<AMX_MOE_TP<amx::GemmKernel224Int8>>(moe_module, "AMXInt8_MOE");

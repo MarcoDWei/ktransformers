@@ -1070,6 +1070,89 @@ class GPTQSafeTensorLoader(FP8SafeTensorLoader):
             down_scales[exp_id] = self.load_tensor(f"{experts_prefix}.{exp_id}.{down_name}.scales", device).float().contiguous()
 
         print(f"[GPTQSafeTensorLoader] Loaded {expert_count} experts from {experts_prefix}")
+
+        return {
+            "gate": gate_weights,
+            "up": up_weights,
+            "down": down_weights,
+            "gate_scale": gate_scales,
+            "up_scale": up_scales,
+            "down_scale": down_scales,
+        }
+
+
+class Int4SafeTensorLoader(SafeTensorLoader):
+    """Loader for INT4 packed quantized expert weights in SafeTensor format.
+
+    Expected tensor naming:
+        {base_key}.mlp.experts.{expert_id}.{gate,up,down}_proj.weight_packed  (int8, packed int4)
+        {base_key}.mlp.experts.{expert_id}.{gate,up,down}_proj.weight_scale   (float32 or bf16)
+
+    This is compatible with the w4a8 dynamic quantization format used by
+    compressed_tensors / vllm quantization pipelines.
+    """
+
+    def load_experts(self, base_key: str, device: str = "cpu"):
+        """Load INT4 packed expert weights and their per-group/channel scales.
+
+        Supports two naming conventions:
+          1. weight_packed / weight_scale  (e.g. compressed_tensors format)
+          2. weight / weight_scale         (e.g. w4a8dyn quantization scripts)
+
+        Args:
+            base_key: Base key like "model.layers.{layer_index}"
+            device: Target device for tensors
+
+        Returns:
+            Dictionary with keys: gate, up, down, gate_scale, up_scale, down_scale
+            Each value is a list of tensors: [expert_id] -> tensor
+        """
+        experts_prefix = f"{base_key}.mlp.experts"
+
+        # Auto-detect naming convention
+        weight_suffix = None
+        for suffix in ["weight_packed", "weight"]:
+            if self.has_tensor(f"{experts_prefix}.0.gate_proj.{suffix}"):
+                weight_suffix = suffix
+                break
+
+        if weight_suffix is None:
+            raise ValueError(
+                f"No INT4 experts found for key {experts_prefix}. "
+                f"Expected tensors like {experts_prefix}.0.gate_proj.weight or "
+                f"{experts_prefix}.0.gate_proj.weight_packed"
+            )
+
+        expert_idx = 0
+        while self.has_tensor(f"{experts_prefix}.{expert_idx}.gate_proj.{weight_suffix}"):
+            expert_idx += 1
+
+        def load_projection(proj_name: str):
+            weight_entries = []
+            scale_entries = []
+
+            for exp_id in range(expert_idx):
+                weight_key = f"{experts_prefix}.{exp_id}.{proj_name}_proj.{weight_suffix}"
+                scale_key = f"{experts_prefix}.{exp_id}.{proj_name}_proj.weight_scale"
+
+                if not self.has_tensor(weight_key):
+                    raise KeyError(f"Missing tensor: {weight_key}")
+                if not self.has_tensor(scale_key):
+                    raise KeyError(f"Missing tensor: {scale_key}")
+
+                weight_tensor = self.load_tensor(weight_key, device).contiguous()
+                # Ensure scale is float32 for C++ from_blob compatibility
+                scale_tensor = self.load_tensor(scale_key, device).float().contiguous()
+
+                weight_entries.append(weight_tensor)
+                scale_entries.append(scale_tensor)
+
+            return weight_entries, scale_entries
+
+        gate_weights, gate_scales = load_projection("gate")
+        up_weights, up_scales = load_projection("up")
+        down_weights, down_scales = load_projection("down")
+
         return {
             "gate": gate_weights,
             "up": up_weights,
