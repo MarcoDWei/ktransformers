@@ -1,0 +1,16 @@
+diff --git a/python/sglang/srt/layers/moe/kt_ep_wrapper.py b/python/sglang/srt/layers/moe/kt_ep_wrapper.py
+index 799724cbc..125a117c5 100644
+--- a/python/sglang/srt/layers/moe/kt_ep_wrapper.py
++++ b/python/sglang/srt/layers/moe/kt_ep_wrapper.py
+@@ -30,7 +30,10 @@ from sglang.srt.layers.quantization.marlin_utils import marlin_permute_scales
+ from sglang.srt.utils import get_compiler_backend, is_cuda
+ 
+ if is_cuda():
+-    from sgl_kernel import gptq_marlin_repack
++    try:
++        from sgl_kernel import gptq_marlin_repack
++    except ImportError:
++        gptq_marlin_repack = None
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.layers.moe import MoeRunnerConfig

@@ -8,109 +8,93 @@ usage() {
   cat <<EOF
 Usage: $0 [SUBCOMMAND] [OPTIONS]
 
-One-click installer for ktransformers (sglang + kt-kernel).
+Installer for ktransformers (sglang + sgl-kernel + kt-kernel).
+Can run all-in-one or step-by-step.
 
 SUBCOMMANDS:
-  all             Full install: submodules → sglang → kt-kernel (default)
-  sglang          Install sglang only
-  kt-kernel       Install kt-kernel only
-  deps            Install system dependencies only
-  -h, --help      Show this help message
+  all               Full install: sglang → sgl-kernel → ktransformers (default)
+  sglang            Step 1: Install sglang python package
+  sgl-kernel        Step 2: Build (Docker) and install sgl-kernel
+  ktransformers     Step 3: Install kt-kernel + ktransformers
+  -h, --help        Show this help message
 
 OPTIONS:
-  --skip-sglang       Skip sglang installation (for "all" subcommand)
-  --skip-kt-kernel    Skip kt-kernel installation (for "all" subcommand)
-  --editable          Install sglang in editable/dev mode (-e)
-  --manual            Pass through to kt-kernel (manual CPU config)
-  --no-clean          Pass through to kt-kernel (skip build clean)
+  --editable        Install in editable/dev mode (-e) where applicable
+  --skip-build      For sgl-kernel: skip Docker build, install existing wheel
+  --manual          For ktransformers: manual CPU config (pass to kt-kernel)
+  --no-clean        For ktransformers: skip build clean (pass to kt-kernel)
 
 EXAMPLES:
   # Full install (recommended)
   $0
 
-  # Install everything in editable mode for development
+  # Step-by-step install
+  $0 sglang
+  $0 sgl-kernel
+  $0 ktransformers
+
+  # Full install, editable mode
   $0 all --editable
 
-  # Install sglang only
-  $0 sglang
+  # sgl-kernel already built, just install the wheel
+  $0 sgl-kernel --skip-build
 
-  # Install kt-kernel only (manual CPU config)
-  $0 kt-kernel --manual
-
-  # Full install, skip sglang (already installed)
-  $0 all --skip-sglang
+  # Only rebuild ktransformers with manual CPU config
+  $0 ktransformers --manual
 
 EOF
-  exit 1
+  exit 0
 }
 
 # ─── Helpers ───────────────────────────────────────────────────────────────────
 
-log_step() {
-  echo ""
-  echo "=========================================="
-  echo "  $1"
-  echo "=========================================="
-  echo ""
-}
-
-log_info() {
-  echo "[INFO] $1"
-}
-
-log_warn() {
-  echo "[WARN] $1"
-}
-
-log_error() {
-  echo "[ERROR] $1" >&2
-}
-
-# Read ktransformers version from version.py and export for sglang-kt
-read_kt_version() {
-  local version_file="$REPO_ROOT/version.py"
-  if [ -f "$version_file" ]; then
-    KT_VERSION=$(python3 -c "exec(open('$version_file').read()); print(__version__)")
-    export SGLANG_KT_VERSION="$KT_VERSION"
-    log_info "ktransformers version: $KT_VERSION (will be used for sglang-kt)"
-  else
-    log_warn "version.py not found; sglang-kt will use its default version"
-  fi
-}
+log_step()  { echo ""; echo "=========================================="; echo "  $1"; echo "=========================================="; echo ""; }
+log_info()  { echo "[INFO] $1"; }
+log_warn()  { echo "[WARN] $1"; }
+log_error() { echo "[ERROR] $1" >&2; }
 
 # ─── Submodule init ────────────────────────────────────────────────────────────
 
 init_submodules() {
   log_step "Initializing git submodules"
-
   if [ ! -d "$REPO_ROOT/.git" ]; then
     log_warn "Not a git repository. Skipping submodule init."
-    log_warn "If you need sglang, clone with: git clone --recursive https://github.com/kvcache-ai/ktransformers.git"
     return 0
   fi
-
   cd "$REPO_ROOT"
   git submodule update --init --recursive
   log_info "Submodules initialized successfully."
 }
 
-# ─── sglang install ───────────────────────────────────────────────────────────
+# ─── Step 1: sglang ───────────────────────────────────────────────────────────
 
-install_sglang() {
+do_install_sglang() {
   local editable="${1:-0}"
-
-  log_step "Installing sglang (kvcache-ai fork)"
-
   local sglang_dir="$REPO_ROOT/third_party/sglang"
-  local pyproject="$sglang_dir/python/pyproject.toml"
 
-  if [ ! -f "$pyproject" ]; then
-    log_error "sglang source not found at $sglang_dir"
-    log_error "Run 'git submodule update --init --recursive' first, or clone with --recursive."
+  log_step "Step 1: Installing sglang"
+
+  if [ ! -f "$sglang_dir/python/pyproject.toml" ]; then
+    log_error "sglang source not found at $sglang_dir/python/"
+    log_error "Run 'git submodule update --init --recursive' first."
     exit 1
   fi
 
   cd "$sglang_dir"
+
+  # Apply patches before install
+  local patch_dir="$REPO_ROOT/patches"
+  if [ -d "$patch_dir" ]; then
+    for patch in "$patch_dir"/sglang-*.patch; do
+      [ -f "$patch" ] || continue
+      if git apply --check "$patch" 2>/dev/null; then
+        log_info "Applying patch: $(basename "$patch")"
+        git apply "$patch"
+      else
+        log_info "Patch already applied or not applicable: $(basename "$patch")"
+      fi
+    done
+  fi
 
   if [ "$editable" = "1" ]; then
     log_info "Installing sglang in editable mode..."
@@ -119,141 +103,156 @@ install_sglang() {
     log_info "Installing sglang..."
     pip install "./python[all]"
   fi
-
   log_info "sglang installed successfully."
 }
 
-# ─── kt-kernel install ────────────────────────────────────────────────────────
+# ─── Step 2: sgl-kernel ───────────────────────────────────────────────────────
 
-install_kt_kernel() {
-  # Forward all remaining args to kt-kernel/install.sh
+do_install_sgl_kernel() {
+  local skip_build="${1:-0}"
+  local sgl_kernel_dir="$REPO_ROOT/third_party/sglang/sgl-kernel"
+
+  log_step "Step 2: sgl-kernel"
+
+  # ── Find or build wheel ──
+  local wheel=""
+  wheel=$(ls -t "$sgl_kernel_dir/dist/"sgl_kernel*.whl 2>/dev/null | head -1) || true
+
+  if [ "$skip_build" = "1" ]; then
+    log_info "Skipping Docker build (--skip-build)."
+    if [ -z "$wheel" ]; then
+      log_error "No pre-built wheel found in $sgl_kernel_dir/dist/"
+      log_error "Run '$0 sgl-kernel' (without --skip-build) first."
+      exit 1
+    fi
+  else
+    if [ ! -f "$sgl_kernel_dir/build.sh" ]; then
+      log_error "sgl-kernel source not found at $sgl_kernel_dir"
+      log_error "Run 'git submodule update --init --recursive' first."
+      exit 1
+    fi
+
+    log_info "Building sgl-kernel via build.sh (Docker-based)..."
+    cd "$sgl_kernel_dir"
+
+    local py_ver cuda_ver
+    py_ver=$(python3 -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
+    cuda_ver=$(nvcc --version 2>/dev/null | grep -oP 'release \K[0-9]+\.[0-9]+' || echo "12.9")
+    log_info "Python: $py_ver, CUDA: $cuda_ver, Arch: $(uname -m)"
+
+    bash build.sh "$py_ver" "$cuda_ver"
+
+    wheel=$(ls -t "$sgl_kernel_dir/dist/"sgl_kernel*.whl 2>/dev/null | head -1) || true
+    if [ -z "$wheel" ]; then
+      log_error "Build finished but no wheel found in $sgl_kernel_dir/dist/"
+      exit 1
+    fi
+  fi
+
+  # ── Install wheel ──
+  log_info "Installing wheel: $wheel"
+  pip install "$wheel" --force-reinstall --no-deps
+  log_info "sgl-kernel installed successfully."
+}
+
+# ─── Step 3: ktransformers (kt-kernel + ktransformers) ────────────────────────
+
+do_install_ktransformers() {
+  local editable="${1:-0}"
+  shift || true
   local kt_args=("$@")
 
-  log_step "Installing kt-kernel"
-
+  # 3a. kt-kernel
+  log_step "Step 3a: Installing kt-kernel"
   local kt_install="$REPO_ROOT/kt-kernel/install.sh"
-
   if [ ! -f "$kt_install" ]; then
-    log_error "kt-kernel/install.sh not found at $kt_install"
+    log_error "kt-kernel/install.sh not found"
     exit 1
   fi
-
   cd "$REPO_ROOT/kt-kernel"
-  bash ./install.sh build "${kt_args[@]}"
-}
+  bash ./install.sh build "${kt_args[@]+"${kt_args[@]}"}"
 
-# ─── deps install ─────────────────────────────────────────────────────────────
-
-install_deps() {
-  log_step "Installing system dependencies"
-
-  local kt_install="$REPO_ROOT/kt-kernel/install.sh"
-
-  if [ ! -f "$kt_install" ]; then
-    log_error "kt-kernel/install.sh not found at $kt_install"
-    exit 1
+  # 3b. ktransformers python package
+  log_step "Step 3b: Installing ktransformers python package"
+  cd "$REPO_ROOT"
+  if [ -f "pyproject.toml" ] || [ -f "setup.py" ]; then
+    if [ "$editable" = "1" ]; then
+      pip install -e .
+    else
+      pip install .
+    fi
+    log_info "ktransformers installed successfully."
+  else
+    log_warn "No pyproject.toml or setup.py in $REPO_ROOT — skipping ktransformers pip install."
   fi
-
-  cd "$REPO_ROOT/kt-kernel"
-  bash ./install.sh deps
 }
 
-# ─── "all" subcommand ─────────────────────────────────────────────────────────
+# ─── Subcommand: all ──────────────────────────────────────────────────────────
 
-install_all() {
-  local skip_sglang=0
-  local skip_kt_kernel=0
+do_install_all() {
   local editable=0
+  local skip_build=0
   local kt_args=()
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --skip-sglang)    skip_sglang=1; shift ;;
-      --skip-kt-kernel) skip_kt_kernel=1; shift ;;
-      --editable)       editable=1; shift ;;
-      --manual)         kt_args+=("--manual"); shift ;;
-      --no-clean)       kt_args+=("--no-clean"); shift ;;
-      -h|--help)        usage ;;
-      *)
-        log_error "Unknown option: $1"
-        usage
-        ;;
+      --editable)    editable=1; shift ;;
+      --skip-build)  skip_build=1; shift ;;
+      --manual)      kt_args+=("--manual"); shift ;;
+      --no-clean)    kt_args+=("--no-clean"); shift ;;
+      -h|--help)     usage ;;
+      *)             log_error "Unknown option: $1"; usage ;;
     esac
   done
 
-  # 1. Init submodules
   init_submodules
 
-  # 2. System dependencies
-  install_deps
+  do_install_sglang "$editable"
+  do_install_sgl_kernel "$skip_build"
+  do_install_ktransformers "$editable" "${kt_args[@]+"${kt_args[@]}"}"
 
-  # 3. Read version for sglang-kt
-  read_kt_version
-
-  # 4. Install sglang
-  if [ "$skip_sglang" = "0" ]; then
-    install_sglang "$editable"
-  else
-    log_info "Skipping sglang installation (--skip-sglang)."
-  fi
-
-  # 4. Build & install kt-kernel
-  if [ "$skip_kt_kernel" = "0" ]; then
-    install_kt_kernel "${kt_args[@]}"
-  else
-    log_info "Skipping kt-kernel installation (--skip-kt-kernel)."
-  fi
-
-  log_step "Installation complete!"
-  echo "  Verify with: kt doctor"
+  log_step "All done!"
+  echo "  Verify: python -c 'import sglang; import sgl_kernel; print(\"OK\")'"
   echo ""
 }
 
-# ─── Subcommand dispatcher ────────────────────────────────────────────────────
+# ─── Dispatcher ───────────────────────────────────────────────────────────────
 
 SUBCMD="all"
 if [[ $# -gt 0 ]]; then
   case "$1" in
-    all|sglang|kt-kernel|deps)
-      SUBCMD="$1"
-      shift
-      ;;
-    -h|--help)
-      usage
-      ;;
-    -*)
-      # Flags without subcommand → default to "all"
-      SUBCMD="all"
-      ;;
-    *)
-      log_error "Unknown subcommand: $1"
-      usage
-      ;;
+    all|sglang|sgl-kernel|ktransformers) SUBCMD="$1"; shift ;;
+    -h|--help) usage ;;
+    -*)        SUBCMD="all" ;;
+    *)         log_error "Unknown subcommand: $1"; usage ;;
   esac
 fi
 
 case "$SUBCMD" in
   all)
-    install_all "$@"
+    do_install_all "$@"
     ;;
   sglang)
-    # Parse sglang-specific options
     editable=0
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --editable) editable=1; shift ;;
-        -h|--help) usage ;;
-        *) log_error "Unknown option for sglang: $1"; usage ;;
-      esac
+    for arg in "$@"; do
+      case "$arg" in --editable) editable=1 ;; -h|--help) usage ;; *) log_error "Unknown option: $arg"; usage ;; esac
     done
     init_submodules
-    read_kt_version
-    install_sglang "$editable"
+    do_install_sglang "$editable"
     ;;
-  kt-kernel)
-    install_kt_kernel "$@"
+  sgl-kernel)
+    skip_build=0
+    for arg in "$@"; do
+      case "$arg" in --skip-build) skip_build=1 ;; -h|--help) usage ;; *) log_error "Unknown option: $arg"; usage ;; esac
+    done
+    init_submodules
+    do_install_sgl_kernel "$skip_build"
     ;;
-  deps)
-    install_deps
+  ktransformers)
+    editable=0; kt_args=()
+    for arg in "$@"; do
+      case "$arg" in --editable) editable=1 ;; --manual) kt_args+=("--manual") ;; --no-clean) kt_args+=("--no-clean") ;; -h|--help) usage ;; *) log_error "Unknown option: $arg"; usage ;; esac
+    done
+    do_install_ktransformers "$editable" "${kt_args[@]+"${kt_args[@]}"}"
     ;;
 esac

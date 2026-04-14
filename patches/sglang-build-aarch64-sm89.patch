@@ -1,0 +1,55 @@
+diff --git a/sgl-kernel/build.sh b/sgl-kernel/build.sh
+index a5ea4905e..58daa6e69 100755
+--- a/sgl-kernel/build.sh
++++ b/sgl-kernel/build.sh
+@@ -53,6 +53,11 @@ echo "NVCC_THREADS:   ${NVCC_THREADS:-32}"
+ echo "USE_CCACHE:     ${USE_CCACHE:-1}"
+ echo "----------------------------------------"
+ 
++# On aarch64, default ENABLE_BELOW_SM90=ON to include SM89 (e.g. 4090D)
++if [ "${ARCH}" = "aarch64" ] && [ -z "${ENABLE_BELOW_SM90:-}" ]; then
++  export ENABLE_BELOW_SM90=ON
++fi
++
+ # Optional build-args (empty string disables)
+ BUILD_ARGS=()
+ [ -n "${ENABLE_CMAKE_PROFILE:-}" ] && BUILD_ARGS+=(--build-arg ENABLE_CMAKE_PROFILE="${ENABLE_CMAKE_PROFILE}")
+@@ -94,6 +99,7 @@ docker run --rm \
+   -v "${CCACHE_HOST_DIR}:/ccache" \
+   -w /sgl-kernel \
+   -e ARCH="${ARCH}" \
++  -e ENABLE_BELOW_SM90="${ENABLE_BELOW_SM90:-}" \
+   "${DEPS_TAG}" \
+   bash -c '
+ set -eux
+@@ -117,11 +123,15 @@ if [ "${USE_CCACHE}" = "1" ]; then
+ fi
+ 
+ if [ "'"${ARCH}"'" = "aarch64" ]; then
+-  export CUDA_NVCC_FLAGS="-Xcudafe --threads=8"
+-  export MAKEFLAGS="-j8"
+-  export CMAKE_BUILD_PARALLEL_LEVEL=2
+-  export NINJAFLAGS="-j4"
+-  echo "ARM detected: Using extra conservative settings (2 parallel jobs)"
++  # Limit parallelism to avoid OOM: each nvcc compilation (especially flash-attn,
++  # cutlass) can use several GB per thread. Cap total concurrent threads.
++  NVCC_THREADS=4
++  PARALLEL=16
++  export CUDA_NVCC_FLAGS="-Xcudafe --threads=${NVCC_THREADS}"
++  export MAKEFLAGS="-j${PARALLEL}"
++  export CMAKE_BUILD_PARALLEL_LEVEL=${PARALLEL}
++  export NINJAFLAGS="-j${PARALLEL}"
++  echo "ARM detected: parallel=${PARALLEL}, nvcc_threads=${NVCC_THREADS}"
+ elif [ "${BUILD_JOBS}" -gt 0 ] 2>/dev/null; then
+   export CMAKE_BUILD_PARALLEL_LEVEL=${BUILD_JOBS}
+ else
+@@ -129,7 +139,9 @@ else
+ fi
+ 
+ export CMAKE_ARGS="${CMAKE_ARGS:-} -DSGL_KERNEL_COMPILE_THREADS=${NVCC_THREADS}"
++[ -n "'"${ENABLE_BELOW_SM90:-}"'" ] && export CMAKE_ARGS="${CMAKE_ARGS} -DENABLE_BELOW_SM90='"${ENABLE_BELOW_SM90}"'"
+ echo "Build parallelism: CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL}, NVCC_THREADS=${NVCC_THREADS}"
++echo "CMAKE_ARGS=${CMAKE_ARGS}"
+ 
+ ${PYTHON_ROOT_PATH}/bin/python -m uv build --wheel -Cbuild-dir=build . --color=always --no-build-isolation
+ ./rename_wheels.sh
