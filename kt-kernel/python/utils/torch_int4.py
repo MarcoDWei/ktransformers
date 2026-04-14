@@ -34,6 +34,7 @@ class TorchInt4MoEWrapper(BaseMoEWrapper):
     """
 
     _int4_loader_instance = None  # Singleton Int4SafeTensorLoader
+    _aten_threads_configured = False  # One-time ATen thread setup
 
     def __init__(
         self,
@@ -53,32 +54,34 @@ class TorchInt4MoEWrapper(BaseMoEWrapper):
         group_size: int = 128,
         numa_nodes: Optional[List[int]] = None,
     ):
-        """
-        Initialize Torch INT4 MoE Wrapper.
-
-        Args:
-            layer_idx: Layer index
-            num_experts: Total number of experts
-            num_experts_per_tok: Number of experts per token (top-k)
-            hidden_size: Hidden dimension size
-            moe_intermediate_size: MoE intermediate size
-            num_gpu_experts: Number of experts to run on GPU
-            cpuinfer_threads: Number of CPU inference threads
-            threadpool_count: Number of NUMA subpools
-            weight_path: Path to int4 quantized weights (SafeTensor format)
-            chunked_prefill_size: Maximum prefill chunk size
-            cpu_save: Whether to perform online quantization from BF16
-            max_deferred_experts_per_token: Number of experts per token to defer.
-            method: Should be "TORCHINT4"
-            group_size: Quantization group size (default: 128)
-        """
         if not _HAS_TORCH_INT4_SUPPORT:
             raise RuntimeError(
                 "Torch INT4 backend not available. kt_kernel_ext was not compiled with USE_TORCH_INT4.\n"
                 "Please recompile with -DKTRANSFORMERS_USE_TORCH_INT4=ON."
             )
 
-        # Initialize base class
+        # Configure ATen parallelism to use kt-kernel's thread allocation.
+        # This controls at::parallel_for and internal matmul threading.
+        # Set once globally — all layers share the same ATen thread pool.
+        if not TorchInt4MoEWrapper._aten_threads_configured:
+            torch.set_num_threads(cpuinfer_threads)
+            TorchInt4MoEWrapper._aten_threads_configured = True
+
+        # Override kt-kernel's thread pool creation: use 1 thread per subpool
+        # instead of cpuinfer_threads total. For TORCHINT4, all computation
+        # parallelism comes from ATen's at::parallel_for; the kt-kernel pool
+        # is only needed for task dispatch (do_numa_job / submit_with_cuda_stream).
+        # This avoids thread over-subscription (N kt-kernel + N ATen = 2N threads).
+        if BaseMoEWrapper._cpu_infer_instance is None:
+            import kt_kernel_ext
+            worker_config = kt_kernel_ext.WorkerPoolConfig()
+            subpool_numa_map = list(range(threadpool_count))
+            subpool_thread_count = [1] * threadpool_count
+            worker_config.subpool_count = threadpool_count
+            worker_config.subpool_numa_map = subpool_numa_map
+            worker_config.subpool_thread_count = subpool_thread_count
+            BaseMoEWrapper._cpu_infer_instance = kt_kernel_ext.CPUInfer(worker_config)
+
         super().__init__(
             layer_idx=layer_idx,
             num_experts=num_experts,
@@ -118,16 +121,7 @@ class TorchInt4MoEWrapper(BaseMoEWrapper):
         down_proj: torch.Tensor,
         physical_to_logical_map_cpu: torch.Tensor,
     ):
-        """
-        Load and quantize weights from BF16/FP16 tensors (online quantization).
-
-        Args:
-            gate_proj: Gate projection weights [num_experts, intermediate_size, hidden_size]
-            up_proj: Up projection weights [num_experts, intermediate_size, hidden_size]
-            down_proj: Down projection weights [num_experts, hidden_size, intermediate_size]
-            physical_to_logical_map_cpu: Mapping from physical to logical expert IDs
-        """
-        # Store tensors to keep them alive
+        """Load and quantize weights from BF16/FP16 tensors (online quantization)."""
         self.gate_proj_bf16 = gate_proj.contiguous()
         self.up_proj_bf16 = up_proj.contiguous()
         self.down_proj_bf16 = down_proj.contiguous()
@@ -144,7 +138,6 @@ class TorchInt4MoEWrapper(BaseMoEWrapper):
         moe_config.max_len = self.chunked_prefill_size
         moe_config.group_max_len = max(1, int(self.chunked_prefill_size))
 
-        # Set BF16 weight pointers
         moe_config.gate_proj = self.gate_proj_bf16.data_ptr()
         moe_config.up_proj = self.up_proj_bf16.data_ptr()
         moe_config.down_proj = self.down_proj_bf16.data_ptr()
@@ -153,27 +146,16 @@ class TorchInt4MoEWrapper(BaseMoEWrapper):
         moe_config.quant_config.group_size = self.group_size
         moe_config.quant_config.zero_point = False
 
-        # Enable save (online quantization) mode
         moe_config.save = True
         moe_config.load = False
 
         self.moe = TorchInt4_MOE(moe_config)
 
-        # Submit quantization task
         self.cpu_infer.submit(self.moe.load_weights_task(physical_to_logical_map_cpu.data_ptr()))
         self.cpu_infer.sync()
 
     def load_weights(self, physical_to_logical_map_cpu: torch.Tensor):
-        """
-        Load pre-quantized int4 weights from safetensor files.
-
-        Expected SafeTensor keys:
-            model.layers.{layer_idx}.mlp.experts.{expert_id}.{gate,up,down}_proj.weight_packed
-            model.layers.{layer_idx}.mlp.experts.{expert_id}.{gate,up,down}_proj.weight_scale
-
-        Args:
-            physical_to_logical_map_cpu: Mapping from physical to logical expert IDs
-        """
+        """Load pre-quantized int4 weights from safetensor files."""
 
         base_key = f"model.layers.{self.layer_idx}"
         weights = self.int4_loader.load_experts(base_key)
@@ -205,7 +187,6 @@ class TorchInt4MoEWrapper(BaseMoEWrapper):
         moe_config.max_len = self.chunked_prefill_size
         moe_config.group_max_len = max(1, int(self.chunked_prefill_size))
 
-        # Set per-expert pointers
         moe_config.gate_projs = gate_ptrs
         moe_config.up_projs = up_ptrs
         moe_config.down_projs = down_ptrs
